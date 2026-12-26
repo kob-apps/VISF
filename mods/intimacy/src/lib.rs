@@ -21,6 +21,7 @@ mod adults_table;
 mod ambient;
 mod audio;
 mod body;
+mod body_size;
 mod bootycall;
 mod camera;
 mod coexist;

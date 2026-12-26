@@ -16,6 +16,8 @@
 - New photos get soft, warm evening light with her well lit, and older ones are shown like that too. Saved photos stay as they are, and one that already looks like that is shown unchanged. **Photo Look** in the settings turns it off for older ones.
 - Move and turn people for a new photo: the D-pad (arrow keys) moves them, away from a wall or from you, and **LB / RB** (Q / E) turns them. The camera comes along. They stop at walls, furniture and ledges.
 - **Scene Faces**: both people smile and laugh during a scene, and **LB + LT** or **H** changes the face. Faces ease from one to the next: they used to snap when the position changed or one sound cut off another.
+- Fixed Lucia shaking during a scene next to ModMee. The scene set her to size 1 on every picture and ModMee put her own size (94 %) back each time. The scene now sets her size aside in a way ModMee leaves alone, and gives it back at the end.
+- Fixed clothes that stayed on in the first position. The game puts some changes off and makes them itself a moment later, and the mod took its own change for somebody else's and refused it, again and again.
 - **Scene Lights**: 13 lights around you during a scene, low and high on every side, that move with you. They are off at first; **LB + RT** or **G** goes through low, medium, high, very high and off, and the settings have it too.
 - The left stick (Z / X) moves the camera up and down for a new photo and in the changing room.
 - **Wearing Now**, first under Accessories in the changing room, lists everything she has on, her own things too, and **X / F** takes it off.

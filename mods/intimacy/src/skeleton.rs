@@ -19,6 +19,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::body_size::BodySize;
 use crate::furniture::{BackPlaneProfile, CarSceneConstraint};
 use crate::math::{Quat, Vec3, joaat32, pack_world_pos};
 use crate::pack::{ActorClip, ContactMode, OralRole};
@@ -780,6 +781,7 @@ struct ActorPoseSlot {
     arm_rig: ArmClearanceRig,
     nudge_xyz: Vec3,
     nudge_yaw: f32,
+    size: BodySize,
 }
 
 struct DriverState {
@@ -2053,6 +2055,16 @@ pub fn set_stage(
 
     let h_root = joaat32("SKEL_ROOT");
     let mut max_root_jump = 0.0f32;
+    // Whoever leaves the scene gets their own size back; for whoever stays it is kept.
+    let mut sizes: Vec<(usize, BodySize)> = Vec::new();
+    for old in st.actors.iter_mut().flatten() {
+        let size = std::mem::take(&mut old.size);
+        if peds.contains(&old.ped) {
+            sizes.push((old.ped, size));
+        } else {
+            size.give_back(old.ped);
+        }
+    }
     for i in peds.len()..MAX_ACTORS {
         st.actors[i] = None;
         ACTOR_SKEL[i].store(0, Ordering::Release);
@@ -2123,6 +2135,7 @@ pub fn set_stage(
             arm_rig,
             nudge_xyz,
             nudge_yaw,
+            size: sizes.iter().position(|s| s.0 == peds[i]).map(|k| sizes.swap_remove(k).1).unwrap_or_default(),
         });
         if let Some(slot) = &st.actors[i] {
             publish_actor_binding(i, slot);
@@ -2422,6 +2435,9 @@ pub fn clear() {
         s.store(-1, Ordering::Release);
     }
     if let Ok(mut st) = DRIVER.lock() {
+        for actor in st.actors.iter().flatten() {
+            actor.size.give_back(actor.ped);
+        }
         st.actors = [const { None }; MAX_ACTORS];
         st.prev_stage_lift_z = 0.0;
         st.stage_lift_z = 0.0;
@@ -2451,15 +2467,16 @@ pub fn clear() {
 /// Writes an actor's world transform matrix into BOTH `CPed` (`+0x40..+0x7F`) AND
 /// `[skel + 0x08]` (`crSkeleton::m_Parent` when distinct) so both the entity transform and
 /// rendered skeleton stay locked to the shared scene anchor without drifting apart.
-unsafe fn anchor_ped_matrix(ped: usize, skel: usize, world_pos: Vec3, world_yaw: f32) {
+unsafe fn anchor_ped_matrix(ped: usize, skel: usize, world_pos: Vec3, world_yaw: f32, size: &BodySize) {
     if !is_ped_live(ped) {
         return;
     }
     let (s, c) = world_yaw.sin_cos();
     // RAGE Z-up: forward = (-sin(yaw), cos(yaw), 0), right = (cos(yaw), sin(yaw), 0), up = (0, 0, 1)
     let right = [c, s, 0.0f32, 0.0];
-    let fwd = [-s, c, 0.0f32, 0.0];
-    let up = [0.0f32, 0.0, 1.0, 0.0];
+    let [fwd_w, up_w] = unsafe { size.for_pose(ped) };
+    let fwd = [-s, c, 0.0f32, fwd_w];
+    let up = [0.0f32, 0.0, 1.0, up_w];
     let packed = pack_world_pos(world_pos);
     unsafe {
         std::ptr::write_unaligned((ped + ENT_RIGHT_OFF) as *mut [f32; 4], right);
@@ -3120,7 +3137,7 @@ unsafe fn apply_pose_to_skeleton(skel: usize, st: &DriverState, actor_idx: usize
     };
     let world_pos = st.effective_anchor(sblend).add(local_off).add(morph_sep_w);
     let world_yaw = st.anchor_yaw + interp_yaw + actor.nudge_yaw;
-    unsafe { anchor_ped_matrix(actor.ped, skel, world_pos, world_yaw) };
+    unsafe { anchor_ped_matrix(actor.ped, skel, world_pos, world_yaw, &actor.size) };
 
     let (Some(pose_buf), Some(total_bones), Some(active_slots)) = (
         unsafe { rd::<usize>(skel) },

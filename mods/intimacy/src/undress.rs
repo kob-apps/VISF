@@ -162,6 +162,11 @@ static BLOCKED_DESTROY_VEHICLE: AtomicU64 = AtomicU64::new(0);
 static OUTFIT_LOCKED_PEDS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static BLOCKED_OUTFIT_APPLIES: AtomicU64 = AtomicU64::new(0);
 static OUR_CLOTH_REQS: Mutex<Vec<(usize, u32, u64)>> = Mutex::new(Vec::new());
+/// Looks our own requests put on locked people. For some pieces (Lucia's own top) the game puts the
+/// change off and calls `APPLY_OUTFIT` itself a few frames later, outside `hook_req_apply`, with the
+/// same 12 bytes. Without this list the guard refused our own change, and it was asked for again
+/// every 450 ms while the clothes stayed on.
+static OUR_LOOKS: Mutex<Vec<(usize, [u32; 3], u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -373,6 +378,23 @@ fn take_our_cloth_req(ped: usize, req_id: u32) -> bool {
     } else {
         false
     }
+}
+
+fn note_our_look(ped: usize, look: [u32; 3], now_ms: u64) {
+    if let Ok(mut list) = OUR_LOOKS.lock() {
+        list.retain(|&(p, l, t)| now_ms.saturating_sub(t) < 15_000 && (p, l) != (ped, look));
+        if list.len() >= 16 {
+            list.remove(0);
+        }
+        list.push((ped, look, now_ms));
+    }
+}
+
+/// Whether this is a look of ours the game had put off. Each one counts once.
+fn take_our_look(ped: usize, look: [u32; 3], now_ms: u64) -> bool {
+    let Ok(mut list) = OUR_LOOKS.lock() else { return false };
+    let found = list.iter().position(|&(p, l, t)| (p, l) == (ped, look) && now_ms.saturating_sub(t) < 15_000);
+    found.map(|k| list.remove(k)).is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2902,7 +2924,18 @@ pub extern "win64" fn hook_apply_outfit(
     a7: usize,
     a8: usize,
 ) -> u8 {
-    if is_outfit_locked_ped(ped) && !ALLOW_OUTFIT_APPLY.with(|c| c.get()) {
+    let mut ours = ALLOW_OUTFIT_APPLY.with(|c| c.get());
+    if is_outfit_locked_ped(ped) {
+        if let Some(look) = unsafe { rd::<[u32; 3]>(appearance) } {
+            let now = crate::now_ms();
+            if ours {
+                note_our_look(ped, look, now);
+            } else {
+                ours = take_our_look(ped, look, now);
+            }
+        }
+    }
+    if is_outfit_locked_ped(ped) && !ours {
         let n = BLOCKED_OUTFIT_APPLIES.fetch_add(1, Ordering::Relaxed);
         if n < 8 {
             let (id, filed, kind) = if is_valid_ptr(appearance) {
@@ -2924,7 +2957,7 @@ pub extern "win64" fn hook_apply_outfit(
     }
     // Our own changes of clothes go past other mods' hooks: an outfit editor would dress her again.
     let direct = crate::coexist::APPLY_OUTFIT_DIRECT.load(Ordering::Acquire);
-    let orig_addr = if direct != 0 && ALLOW_OUTFIT_APPLY.with(|c| c.get()) {
+    let orig_addr = if direct != 0 && ours {
         direct
     } else {
         ORIG_APPLY_OUTFIT.load(Ordering::Acquire)
@@ -3206,6 +3239,24 @@ mod tests {
         });
         assert!(inner);
         assert!(!ALLOW_OUTFIT_APPLY.with(|c| c.get()));
+    }
+
+    #[test]
+    fn a_change_of_ours_the_game_put_off_is_known_again_once() {
+        let (ped, other) = (0xDEAD_BEEF_0030usize, 0xDEAD_BEEF_0040usize);
+        let look = [0x89CE_1453, 0xABF8_7212, 0xFF0F_0403];
+        note_our_look(ped, look, 1_000);
+        // Another person, another outfit (ModMee's) and one that comes far too late stay refused.
+        assert!(!take_our_look(other, look, 1_060));
+        assert!(!take_our_look(ped, [0xA9B3_5519, 0xADDF_EB57, 0xFF0F_0403], 1_060));
+        assert!(!take_our_look(ped, look, 20_000));
+        assert!(take_our_look(ped, look, 1_060));
+        assert!(!take_our_look(ped, look, 1_061));
+        // The same change asked for twice is still one entry.
+        note_our_look(ped, look, 2_000);
+        note_our_look(ped, look, 2_450);
+        assert!(take_our_look(ped, look, 2_500));
+        assert!(!take_our_look(ped, look, 2_500));
     }
 
     #[test]
