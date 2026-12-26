@@ -230,7 +230,7 @@ fn golden(head: Vec3, viewer: Vec3, f: Framing) -> Option<[(Vec3, [i32; 3], f32)
     Some([
         (at(0.8, 1.6, 0.25)?, [255, 214, 160], 1.0),
         (at(0.8 - std::f32::consts::PI, 1.4, 0.45)?, [255, 176, 84], 1.6),
-        (at(-0.25, f.dist.clamp(1.2, 2.4), -0.35)?, [255, 236, 214], 0.35),
+        (at(-0.25, f.dist.clamp(1.2, 2.4), -0.35)?, [255, 214, 160], 0.35),
     ])
 }
 
@@ -273,7 +273,7 @@ fn shine_locked((name, power): (&str, f32), ped: usize, viewer: Vec3, f: Framing
         return;
     }
     let Some(at) = anchor.or_else(|| head(ped)).and_then(|head| lamp(head, viewer, f)) else { return };
-    unsafe { rva::draw_light_locked(at, [255, 244, 229], 7.0, power) };
+    unsafe { rva::draw_gold_light_locked(at, 7.0, power) };
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     if LOGGED.swap(power as usize, Ordering::Relaxed) != power as usize {
         tracing::info!("intimacy/strangers: light {name} ({power}) at {:.1}, {:.1}, {:.1}", at.x, at.y, at.z);

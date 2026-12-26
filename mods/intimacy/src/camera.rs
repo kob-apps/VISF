@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use crate::math::{Vec3, joaat32, pack_world_pos};
 use crate::pack::{ContactMode, OralRole};
 use crate::rva::{
-    WORLD_PROBE_FLAGS_MAP_AND_PROPS, entity_bone_world_pos, is_ped_live, is_valid_ptr, probe_world_ray,
+    WORLD_PROBE_FLAGS_MAP, WORLD_PROBE_FLAGS_MAP_AND_PROPS, entity_bone_world_pos, is_ped_live, is_valid_ptr, probe_world_ray,
 };
 
 /// `camFrame` offsets (verified in `bbc-mods/mods/first-person/src/lib.rs`).
@@ -32,6 +32,8 @@ pub enum CamMode {
     Actor0Pov = 2,
     Actor1Pov = 3,
     CinematicSide = 4,
+    /// Not tied to the couple: walks where the player steers it.
+    Free = 5,
 }
 
 impl CamMode {
@@ -41,18 +43,19 @@ impl CamMode {
             2 => Self::Actor0Pov,
             3 => Self::Actor1Pov,
             4 => Self::CinematicSide,
+            5 => Self::Free,
             _ => Self::Game,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_u8(((self as u8) + 1) % 5)
+        Self::from_u8(((self as u8) + 1) % 6)
     }
 
     pub fn label(self) -> String {
         match self {
             Self::Game => "Game Camera".to_string(),
-            Self::Orbit => "Scene Free Orbit".to_string(),
+            Self::Orbit => "Scene Orbit".to_string(),
             Self::Actor0Pov => {
                 POV_LABELS
                     .lock()
@@ -70,6 +73,7 @@ impl CamMode {
                     .unwrap_or_else(|| "Mandy POV".to_string())
             }
             Self::CinematicSide => "Cinematic Close-Up".to_string(),
+            Self::Free => "Free Camera".to_string(),
         }
     }
 }
@@ -136,6 +140,100 @@ static CINE_YAW: AtomicU32 = AtomicU32::new(0);
 static CINE_PITCH: AtomicU32 = AtomicU32::new(0);
 static CINE_ZOOM: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
 
+/// Furthest the orbit and close-up cameras go from the couple. Walls stop them earlier.
+const DIST_MAX: f32 = 25.0;
+/// Up to here furniture stops the camera too; further out only walls, floors and ceilings do,
+/// or a chair behind the camera would end the zoom.
+const FURNITURE_DIST: f32 = 2.0;
+/// Widest view of the cameras that sit in a head and can't back away (degrees).
+const POV_FOV_MAX: f32 = 120.0;
+/// Furthest the free camera walks from the couple.
+const FREE_RANGE: f32 = 60.0;
+/// Room the free camera keeps to a wall.
+const FREE_GAP: f32 = 0.20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FreeView {
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
+
+/// The free camera; `None` until it is picked, then it starts from the last picture (`LAST_VIEW`).
+static FREE: Mutex<Option<FreeView>> = Mutex::new(None);
+static LAST_VIEW: Mutex<Option<FreeView>> = Mutex::new(None);
+
+/// Zoom steps grow with the distance, so far out doesn't take forever and close up stays fine.
+fn zoom_step(dist: f32, d: f32) -> f32 {
+    d * (dist / 1.5).max(1.0)
+}
+
+/// Where a zoom starts: at the wall that holds the camera, not at the distance asked for behind it.
+fn zoom_from(raw: f32, probed: f32, d: f32) -> f32 {
+    if d < 0.0 && probed.is_finite() && probed >= 0.42 { raw.min(probed) } else { raw }
+}
+
+/// One step of the free camera. Each axis is tried by itself, so it slides along a wall.
+fn free_step(from: Vec3, step: Vec3, centre: Vec3, hit: impl Fn(Vec3, Vec3) -> Option<Vec3>) -> Vec3 {
+    let mut at = from;
+    for d in [Vec3::new(step.x, 0.0, 0.0), Vec3::new(0.0, step.y, 0.0), Vec3::new(0.0, 0.0, step.z)] {
+        let len = d.len_sq().sqrt();
+        if !len.is_finite() || len < 1e-6 {
+            continue;
+        }
+        let way = d.scale(1.0 / len);
+        let free = hit(at, at.add(way.scale(len + FREE_GAP))).map_or(len, |h| (h.dist(at) - FREE_GAP).clamp(0.0, len));
+        at = at.add(way.scale(free));
+    }
+    let off = at.sub(centre);
+    let far = off.len_sq().sqrt();
+    if far > FREE_RANGE { centre.add(off.scale(FREE_RANGE / far)) } else { at }
+}
+
+/// Walks the free camera: `side`, `ahead` and `up` in -1..1, `zoom` back (+) or in (-) along the view.
+pub fn walk_free(side: f32, ahead: f32, up: f32, zoom: f32, dt: f32) {
+    if [side, ahead, up, zoom, dt].iter().any(|v| !v.is_finite()) || (side == 0.0 && ahead == 0.0 && up == 0.0 && zoom == 0.0) {
+        return;
+    }
+    let Ok(mut free) = FREE.lock() else { return };
+    let Some(v) = free.as_mut() else { return };
+    let centre = Vec3::new(load_f32(&ANCHOR_X), load_f32(&ANCHOR_Y), load_f32(&ANCHOR_Z));
+    let away = v.pos.dist(centre).min(FREE_RANGE);
+    let pace = (1.6 + away * 0.35) * dt;
+    let walk = dir_from_angles(v.yaw + std::f32::consts::FRAC_PI_2, 0.0)
+        .scale(side * pace)
+        .add(dir_from_angles(v.yaw, 0.0).scale(ahead * pace))
+        .add(Vec3::new(0.0, 0.0, up * pace));
+    let back = dir_from_angles(v.yaw, v.pitch).scale(-zoom_step(away, zoom));
+    v.pos = free_step(v.pos, walk.add(back), centre, |a, b| probe_world_ray(a, b, WORLD_PROBE_FLAGS_MAP));
+}
+
+fn look_free(dyaw: f32, dup: f32) {
+    if let Ok(mut free) = FREE.lock()
+        && let Some(v) = free.as_mut()
+    {
+        v.yaw = wrap_pi(v.yaw + dyaw);
+        v.pitch = (v.pitch + dup).clamp(-POV_PITCH_MAX, POV_PITCH_MAX);
+    }
+}
+
+fn orbit_offset(yaw: f32, pitch: f32, dist: f32) -> Vec3 {
+    dir_from_angles(yaw, pitch).scale(dist)
+}
+
+/// Free camera of this frame. Without a last picture (a scene that starts with it) it stands where the orbit would.
+fn free_view(look_center: Vec3, ayaw: f32) -> Option<FreeView> {
+    let mut free = FREE.lock().ok()?;
+    Some(*free.get_or_insert_with(|| {
+        let last = LAST_VIEW.lock().ok().and_then(|l| *l);
+        last.unwrap_or_else(|| {
+            let pos = look_center.add(orbit_offset(ayaw + load_f32(&ORBIT_YAW), load_f32(&ORBIT_PITCH), 1.15));
+            let (yaw, pitch) = angles_from_dir(look_center.sub(pos).normalize());
+            FreeView { pos, yaw, pitch }
+        })
+    }))
+}
+
 fn load_f32(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
@@ -173,7 +271,7 @@ fn step_look(yaw: f32, pitch: f32, base_yaw: f32, base_pitch: f32, dyaw: f32, du
 /// Looks around in a POV camera: `dyaw` right, `dup` up (radians), `dfov` zoom out (degrees).
 pub fn adjust_pov(dyaw: f32, dup: f32, dfov: f32) {
     if dfov != 0.0 {
-        store_f32(&POV_FOV, (load_f32(&POV_FOV) + dfov).clamp(30.0, 90.0));
+        store_f32(&POV_FOV, (load_f32(&POV_FOV) + dfov).clamp(30.0, POV_FOV_MAX));
     }
     if dyaw == 0.0 && dup == 0.0 {
         return;
@@ -197,18 +295,24 @@ fn closeup_pose(center: Vec3, anchor_z: f32, yaw: f32, indoors: bool) -> (Vec3, 
     let side = Vec3::new(1.35 * scale, 0.35 * scale, 0.30 * scale).rotate_z(yaw);
     let (sy, sp) = angles_from_dir(side.normalize());
     let pitch = (sp + load_f32(&CINE_PITCH)).clamp(-0.65, 1.35);
-    let limit = if indoors { 1.55 } else { 4.5 };
-    let dist = (side.len_sq().sqrt() * load_f32(&CINE_ZOOM)).clamp(0.45, limit);
+    let dist = (side.len_sq().sqrt() * load_f32(&CINE_ZOOM)).clamp(0.45, DIST_MAX);
     let mut pos = center.add(dir_from_angles(sy + load_f32(&CINE_YAW), pitch).scale(dist));
-    pos.z = pos.z.clamp(anchor_z - 0.55, anchor_z + 1.25);
+    pos.z = pos.z.max(anchor_z - 0.55);
     (pos, pos.dist(center).max(0.42))
 }
+
+/// Length of the close-up's preset offset in `closeup_pose` (0.72 of it indoors).
+const CLOSEUP_DIST: f32 = 1.4265;
 
 /// Moves the close-up camera around the couple (same directions as the free orbit camera).
 pub fn adjust_closeup(dyaw: f32, dpitch: f32, dzoom: f32) {
     store_f32(&CINE_YAW, wrap_pi(load_f32(&CINE_YAW) + dyaw));
     store_f32(&CINE_PITCH, (load_f32(&CINE_PITCH) + dpitch).clamp(-0.85, 1.10));
-    store_f32(&CINE_ZOOM, (load_f32(&CINE_ZOOM) + dzoom).clamp(0.45, 1.8));
+    if dzoom != 0.0 {
+        let base = if INDOORS.load(Ordering::Relaxed) { CLOSEUP_DIST * 0.72 } else { CLOSEUP_DIST };
+        let from = zoom_from(load_f32(&CINE_ZOOM) * base, load_f32(&CAM_COLLISION_DIST_BITS), dzoom) / base;
+        store_f32(&CINE_ZOOM, (from + zoom_step(from * base, dzoom)).clamp(0.45, DIST_MAX / base));
+    }
 }
 
 /// Points the POV back at the partner (new position or camera); the zoom is kept.
@@ -715,7 +819,8 @@ pub fn update_collision_probe() {
     if !desired_dist.is_finite() || desired_dist < 0.42 {
         return;
     }
-    let target_dist = if let Some(hit) = probe_world_ray(look_center, desired_pos, WORLD_PROBE_FLAGS_MAP_AND_PROPS) {
+    let flags = if desired_dist > FURNITURE_DIST { WORLD_PROBE_FLAGS_MAP } else { WORLD_PROBE_FLAGS_MAP_AND_PROPS };
+    let target_dist = if let Some(hit) = probe_world_ray(look_center, desired_pos, flags) {
         let hit_d = hit.dist(look_center);
         (hit_d - 0.16).clamp(0.42, desired_dist)
     } else {
@@ -723,7 +828,7 @@ pub fn update_collision_probe() {
     };
 
     let prev = f32::from_bits(CAM_COLLISION_DIST_BITS.load(Ordering::Relaxed));
-    let next = if prev.is_finite() && prev > 0.25 && prev < 10.0 {
+    let next = if prev.is_finite() && prev > 0.25 && prev < DIST_MAX * 2.0 {
         let alpha = if target_dist < prev { 1.0 } else { 0.16 };
         prev + (target_dist - prev) * alpha
     } else {
@@ -734,6 +839,11 @@ pub fn update_collision_probe() {
 
 pub fn cycle_mode() -> CamMode {
     let next = mode().next();
+    if next == CamMode::Free
+        && let Ok(mut free) = FREE.lock()
+    {
+        *free = None; // starts from the picture on the screen now
+    }
     MODE.store(next as u8, Ordering::Relaxed);
     recenter_pov();
     next
@@ -749,6 +859,8 @@ pub fn adjust_view(mode: CamMode, yaw: f32, pitch: f32, zoom: f32, mouse_x: f32,
             adjust_pov(yaw + mouse_x * 0.5, pitch - mouse_y * 0.5, zoom * 25.0),
         CamMode::CinematicSide => adjust_closeup(yaw + mouse_x, pitch + mouse_y, zoom * 0.7),
         CamMode::Orbit => adjust_orbit(yaw + mouse_x, pitch + mouse_y, zoom),
+        // Zoom moves it, see `walk_free`.
+        CamMode::Free => look_free(yaw + mouse_x * 0.5, pitch - mouse_y * 0.5),
         CamMode::Game => {}
     }
 }
@@ -756,8 +868,8 @@ pub fn adjust_view(mode: CamMode, yaw: f32, pitch: f32, zoom: f32, mouse_x: f32,
 pub fn adjust_orbit(dyaw: f32, dpitch: f32, ddist: f32) {
     let yaw = f32::from_bits(ORBIT_YAW.load(Ordering::Relaxed)) + dyaw;
     let pitch = (f32::from_bits(ORBIT_PITCH.load(Ordering::Relaxed)) + dpitch).clamp(-0.65, 1.35);
-    let max_d = if INDOORS.load(Ordering::Relaxed) { 1.60 } else { 4.5 };
-    let dist = (f32::from_bits(ORBIT_DIST.load(Ordering::Relaxed)) + ddist).clamp(0.45, max_d);
+    let from = zoom_from(load_f32(&ORBIT_DIST), load_f32(&CAM_COLLISION_DIST_BITS), ddist);
+    let dist = (from + zoom_step(from, ddist)).clamp(0.45, DIST_MAX);
     ORBIT_YAW.store(yaw.to_bits(), Ordering::Relaxed);
     ORBIT_PITCH.store(pitch.to_bits(), Ordering::Relaxed);
     ORBIT_DIST.store(dist.to_bits(), Ordering::Relaxed);
@@ -773,6 +885,11 @@ pub fn set_scene(active: bool, anchor: Vec3, anchor_yaw: f32, actor0: usize, act
     ACTOR0_PED.store(actor0, Ordering::Relaxed);
     ACTOR1_PED.store(actor1, Ordering::Relaxed);
     INDOORS.store(indoors, Ordering::Relaxed);
+    for view in [&FREE, &LAST_VIEW] {
+        if let Ok(mut v) = view.lock() {
+            *v = None;
+        }
+    }
     if active {
         let default_dist: f32 = if indoors { 1.15 } else { 1.80 };
         ORBIT_DIST.store(default_dist.to_bits(), Ordering::Relaxed);
@@ -795,6 +912,13 @@ pub fn set_scene(active: bool, anchor: Vec3, anchor_yaw: f32, actor0: usize, act
         LAST_LOGGED_POV_ARCH.store(255, Ordering::Relaxed);
     }
     ACTIVE.store(active, Ordering::Release);
+}
+
+fn remember_view(pos: Vec3, target: Vec3) {
+    if let Ok(mut last) = LAST_VIEW.lock() {
+        let (yaw, pitch) = angles_from_dir(target.sub(pos).normalize());
+        *last = Some(FreeView { pos, yaw, pitch });
+    }
 }
 
 unsafe fn write_cam_frame(frame: usize, pos: Vec3, target: Vec3, fov: f32, near: f32) {
@@ -844,7 +968,7 @@ fn pov_look(pos: Vec3, tgt: Vec3, fov: f32, ayaw: f32) -> (Vec3, f32) {
     let (by, bp) = angles_from_dir(tgt.sub(pos).normalize());
     store_f32(&POV_BASE_YAW, by);
     store_f32(&POV_BASE_PITCH, bp);
-    let fov = (fov + load_f32(&POV_FOV) - POV_FOV_DEFAULT).clamp(30.0, 100.0);
+    let fov = (fov + load_f32(&POV_FOV) - POV_FOV_DEFAULT).clamp(30.0, POV_FOV_MAX);
     if !POV_FREE.load(Ordering::Acquire) {
         return (tgt, fov);
     }
@@ -905,29 +1029,10 @@ pub extern "C" fn hook_propagate_frame(frame: usize) {
                     let offset = Vec3::new(yaw.sin() * cp * dist, yaw.cos() * cp * dist, pitch.sin() * dist);
                     let mut pos = look_center.add(offset);
                     if indoors {
-                        // Only clamp to Mandy's kitchen walls when the scene anchor is actually in her kitchen
-                        // (never yank the camera if F8 is triggered in Mandy's bedroom or driveway).
-                        let in_kitchen = anchor.x >= -2213.2
-                            && anchor.x <= -2207.5
-                            && anchor.y >= -5454.5
-                            && anchor.y <= -5450.5;
-                        if in_kitchen {
-                            pos.x = pos.x.clamp(-2213.0, -2207.5);
-                            pos.y = pos.y.clamp(-5454.25, -5450.5);
-                        } else if crate::bootycall::is_in_any_safehouse(anchor) {
-                            // Keep orbit tightly framed inside safehouse room walls around the anchor.
-                            let dx = pos.x - anchor.x;
-                            let dy = pos.y - anchor.y;
-                            let r2 = dx * dx + dy * dy;
-                            let max_r = 1.55f32;
-                            if r2 > max_r * max_r {
-                                let s = max_r / r2.sqrt();
-                                pos.x = anchor.x + dx * s;
-                                pos.y = anchor.y + dy * s;
-                            }
-                        }
-                        pos.z = pos.z.clamp(anchor.z - 0.50, anchor.z + 1.25);
+                        // The walls themselves stop it (`update_collision_probe`); this only keeps it off the floor.
+                        pos.z = pos.z.max(anchor.z - 0.50);
                     }
+                    remember_view(pos, look_center);
                     unsafe { write_cam_frame(frame, pos, look_center, 52.0, 0.08) };
                 }
                 CamMode::Actor0Pov => {
@@ -1019,7 +1124,13 @@ pub extern "C" fn hook_propagate_frame(frame: usize) {
                     if probed.is_finite() && probed >= 0.40 && probed < dist {
                         pos = look_center.add(pos.sub(look_center).scale(probed / dist));
                     }
+                    remember_view(pos, look_center);
                     unsafe { write_cam_frame(frame, pos, look_center, 42.0, 0.08) };
+                }
+                CamMode::Free => {
+                    if let Some(v) = free_view(look_center, ayaw) {
+                        unsafe { write_cam_frame(frame, v.pos, v.pos.add(dir_from_angles(v.yaw, v.pitch)), 52.0, 0.08) };
+                    }
                 }
                 CamMode::Game => {}
             }
@@ -1201,5 +1312,50 @@ mod tests {
         // Partner straight below: free to turn all the way.
         let (y, _) = step_look(0.0, -1.4, 0.0, -1.4, 2.6, 0.0);
         assert!((y - 2.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cameras_zoom_out_far_and_come_back_from_a_wall_at_once() {
+        // Far out, quicker the further it is.
+        let mut d = 1.8f32;
+        let mut steps = 0;
+        while d < DIST_MAX && steps < 1000 {
+            d += zoom_step(d, 1.6 / 60.0);
+            steps += 1;
+        }
+        assert!(steps < 60 * 4, "{steps} frames to the end");
+        // Held by a wall at 3 m with 20 m asked for: zooming in starts at the wall, out keeps what was asked.
+        assert_eq!(zoom_from(20.0, 3.0, -0.1), 3.0);
+        assert_eq!(zoom_from(20.0, 3.0, 0.1), 20.0);
+        assert_eq!(zoom_from(2.0, f32::NAN, -0.1), 2.0);
+        let side = Vec3::new(1.35, 0.35, 0.30);
+        assert!((side.len_sq().sqrt() - CLOSEUP_DIST).abs() < 1e-3);
+    }
+
+    #[test]
+    fn every_camera_comes_up_once() {
+        let mut m = CamMode::Game;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(m);
+            m = m.next();
+        }
+        assert_eq!(m, CamMode::Game);
+        assert_eq!(seen[5], CamMode::Free);
+        assert_eq!(CamMode::from_u8(CamMode::Free as u8), CamMode::Free);
+    }
+
+    #[test]
+    fn free_camera_slides_along_walls_and_stays_near() {
+        // Wall at x = 1.
+        let wall = |a: Vec3, b: Vec3| (a.x < 1.0 && b.x > 1.0).then(|| Vec3::new(1.0, a.y, a.z));
+        let mut at = Vec3::ZERO;
+        for _ in 0..100 {
+            at = free_step(at, Vec3::new(0.1, 0.05, 0.0), Vec3::ZERO, wall);
+        }
+        assert!((at.x - (1.0 - FREE_GAP)).abs() < 1e-3, "{}", at.x);
+        assert!((at.y - 5.0).abs() < 1e-3, "slides on");
+        let far = free_step(at, Vec3::new(0.0, 500.0, 0.0), Vec3::ZERO, |_, _| None);
+        assert!((far.len_sq().sqrt() - FREE_RANGE).abs() < 0.01);
     }
 }

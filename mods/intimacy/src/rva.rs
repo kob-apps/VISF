@@ -2738,6 +2738,15 @@ pub fn game_frame() -> u32 {
     if b == 0 { 0 } else { unsafe { rd::<u32>(b + RVA_GAME_CLOCK_MAIN + 4) }.unwrap_or(0) }
 }
 
+/// The mod's own lamps are golden, see [`draw_light_locked`].
+///
+/// # Safety
+/// Script thread, under the natives lock.
+pub unsafe fn draw_gold_light_locked(pos: Vec3, range: f32, intensity: f32) {
+    // Gold is darker than white: a bit more of it for the same light.
+    unsafe { draw_light_locked(pos, [255, 196, 112], range, intensity * 1.3) }
+}
+
 /// A light that burns for this frame only. Script thread, under the natives lock.
 pub unsafe fn draw_light_locked(pos: Vec3, rgb: [i32; 3], range: f32, intensity: f32) {
     // Only the lamp is off if this isn't the function it should be, not the whole mod.

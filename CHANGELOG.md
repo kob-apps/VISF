@@ -15,6 +15,10 @@
 - **Options**, **Flirt** and **Spend Time** stay on the screen while LT is held on somebody. The game used to hide them for that time.
 - New photos get soft, warm light with her well lit, by day and at night, and older ones are shown like that too. Night skies stay black. **Photo Brightness** in the settings has four steps, from Evening to Very Bright. Saved photos stay as they are, and **Photo Look** turns all of it off for older ones. A photo with an empty file `portrait-NN.keep` beside it is always shown exactly as it was saved.
 - Move and turn people for a new photo: the D-pad (arrow keys) moves them, away from a wall or from you, and **LB / RB** (Q / E) turns them. The camera comes along. They stop at walls, furniture and ledges.
+- **Zoom**: the orbit and close-up cameras go up to 25 m away (it was 1.6 m indoors), quicker the further out they are, and only walls stop them. The two POV cameras zoom out to 120 degrees.
+- **Free Camera**, a new one after Close-Up (**LB + RB** / **F6**): the left stick / WASD walks, the right stick / mouse looks, LT / RT or the wheel moves back and forward along the view, E / Q goes up and down. Walls stop it.
+- **Move to top** (RT / T on a card, or in the R3 / O menu) puts a contact first in the Strangers app without a call.
+- The lamps of scenes, photos and the changing room are golden instead of white.
 - **Scene Faces**: both people smile and laugh during a scene, and **LB + LT** or **H** changes the face. Faces ease from one to the next: they used to snap when the position changed or one sound cut off another.
 - Fixed Lucia shaking during a scene next to ModMee. The scene set her to size 1 on every picture and ModMee put her own size (94 %) back each time. The scene now sets her size aside in a way ModMee leaves alone, and gives it back at the end.
 - Fixed clothes that stayed on in the first position. The game puts some changes off and makes them itself a moment later, and the mod took its own change for somebody else's and refused it, again and again.

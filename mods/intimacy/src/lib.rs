@@ -9,7 +9,7 @@
 //! - `F8`: Replay / dev trigger with nearby Mandy (or nearest live ped) without replaying the sink minigame
 //! - `]` / `[` (or `PageUp` / `PageDown`): Next / Previous animation stage (0.35 s smooth cross-fade)
 //! - `+` / `-`: Playback speed up / down (`0.4x`..`2.5x`)
-//! - `F6`: Cycle scene camera (`Game` -> `Free Orbit` -> `Jason POV` -> `Mandy POV` -> `Cinematic Close-Up`)
+//! - `F6`: Cycle scene camera (`Game` -> `Free Orbit` -> `Jason POV` -> `Mandy POV` -> `Cinematic Close-Up` -> `Free Camera`)
 //! - `I/J/K/L` + `O/P`: Orbit camera pitch/yaw/zoom
 //! - `F9`: Cycle actor undress level (`Clothed` / `Top Off` / `Full Strip`)
 //! - `Numpad 4/6/8/2/7/9`: Nudge active actor X/Y/Z alignment; `Numpad 0`: toggle actor 0/1; `Numpad 5`: reset offset
@@ -1622,13 +1622,14 @@ fn tick_frame() {
 
     let deck_open = foreground && !active && !game_paused && pester::is_strangers_deck_open();
     if deck_open {
-        use person_menu::Action::{Copy, Outfit, Photo, Remove, Rename, Send};
+        use person_menu::Action::{Copy, Outfit, Photo, Remove, Rename, Send, Top};
         for (button, key, action) in [
             (gamepad::BTN_X, b'R', Photo),
             (gamepad::BTN_RTHUMB, b'O', Outfit),
             (gamepad::BTN_LTHUMB, b'N', Rename),
             (gamepad::BTN_LB, b'G', Send),
             (gamepad::BTN_RB, b'C', Copy),
+            (gamepad::BTN_RT, b'T', Top),
             (gamepad::BTN_Y, 0x2E, Remove),
         ] {
             if hit(button, key as i32) {
@@ -2333,6 +2334,17 @@ fn tick_frame() {
     }
     if camera::enabled() {
         camera::adjust_view(cam_mode, dyaw, dpitch, ddist, mouse_yaw, mouse_pitch);
+        if cam_mode == camera::CamMode::Free && !kb_move_held {
+            let stick = if pad.connected() && !binds.any_action_mod_held(&pad) { pad.left_stick() } else { (0.0, 0.0) };
+            let key = |plus: i32, minus: i32| keys.held(plus) as i8 as f32 - keys.held(minus) as i8 as f32;
+            camera::walk_free(
+                (stick.0 + key(b'D' as i32, b'A' as i32)).clamp(-1.0, 1.0),
+                (stick.1 + key(b'W' as i32, b'S' as i32)).clamp(-1.0, 1.0),
+                key(b'E' as i32, b'Q' as i32),
+                ddist,
+                dt,
+            );
+        }
     }
 
     // Whole-scene positioning on KB+M: Hold `kb_move_mod` + WASD (move), E/Space (up), Q/C (down), Mouse X (rotate).
@@ -2743,7 +2755,7 @@ fn register_switches() {
         group: "Intimacy",
         key: "intimacy.scene_camera",
         label: "Scene Orbit & POV Camera",
-        help: "Allow F6 / L1+R1 / LB+RB to cycle Free Orbit, Jason POV, Mandy POV, and Close-Up camera angles during scenes.",
+        help: "Allow F6 / L1+R1 / LB+RB to cycle Orbit, Jason POV, Mandy POV, Close-Up and the Free Camera during scenes. The free camera walks with the left stick / WASD.",
         get: camera::enabled,
         set: camera::set_enabled,
     });

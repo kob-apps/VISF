@@ -21,10 +21,12 @@ pub enum Action {
     Rename,
     Send,
     Copy,
+    /// First in the app, as if she had just been called.
+    Top,
     Remove,
 }
-const ACTIONS: [Action; 6] =
-    [Action::Photo, Action::Outfit, Action::Rename, Action::Send, Action::Copy, Action::Remove];
+const ACTIONS: [Action; 7] =
+    [Action::Photo, Action::Outfit, Action::Rename, Action::Send, Action::Copy, Action::Top, Action::Remove];
 
 /// So long "Remove" can't be pressed yet.
 const WAIT_MS: u64 = 3_000;
@@ -132,6 +134,12 @@ fn start(who: &Contact, action: Action, here: bool, now: u64) -> Option<Screen> 
         Action::Rename => return Some(Screen::Rename { text: String::new(), at: (0, 0), wrong: None }),
         Action::Send => return Some(Screen::HandOver { copy: false }),
         Action::Copy => return Some(Screen::HandOver { copy: true }),
+        Action::Top => {
+            if let Some(slot) = strangers::slot_of_tex(who.tex) {
+                strangers::contacted(slot);
+                toast(&format!("{} is first in the app now", who.name));
+            }
+        }
         Action::Remove => return Some(Screen::Remove { since: now }),
     }
     None
@@ -312,6 +320,7 @@ fn popup(m: &Menu, now: u64, pad: bool) -> Popup {
                 "Rename",
                 if to == "Lucia" { "Send to Lucia" } else { "Send to Jason" },
                 if to == "Lucia" { "Copy to Lucia" } else { "Copy to Jason" },
+                "Move to the top",
                 "Remove",
             ],
             row: *row,
@@ -459,7 +468,7 @@ mod tests {
         assert_eq!(popup(&m, 0, true).rows.len(), ACTIONS.len());
         let up = Buttons { dir: [true, false, false, false], ..Buttons::default() };
         m.step(&up, 10);
-        assert_eq!(m.screen, Screen::Options(5));
+        assert_eq!(m.screen, Screen::Options(6));
         assert!(matches!(m.step(&Buttons { a: true, ..Buttons::default() }, 20), Step::Do(Action::Remove)));
         assert!(matches!(start(&ROSIE, Action::Remove, true, 20), Some(Screen::Remove { since: 20 })));
         assert_eq!(start(&ROSIE, Action::Copy, true, 20), Some(Screen::HandOver { copy: true }));

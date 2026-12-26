@@ -108,7 +108,7 @@ pub fn pump_script_thread_locked(now: u64) {
     }
     drop(last);
     for at in places(low, high) {
-        unsafe { rva::draw_light_locked(at, [255, 244, 229], RANGE, LEVELS[level()].1) };
+        unsafe { rva::draw_gold_light_locked(at, RANGE, LEVELS[level()].1) };
     }
 }
 

@@ -2050,6 +2050,7 @@ fn card_bar(count: &str, line: &str, pad: bool) -> View {
         prompt("RENAME", "L3", "N"),
         prompt(&format!("SEND TO {to}"), "LB", "G"),
         prompt(&format!("COPY TO {to}"), "RB", "C"),
+        prompt("MOVE TO TOP", "RT", "T"),
         prompt("REMOVE", "Y", "DEL"),
     ];
     View { card: format!("{count}  \u{b7}  {line}"), prompts, pad, ..View::default() }
@@ -2895,7 +2896,7 @@ mod card_bar_tests {
     fn every_button_is_named() {
         let v = card_bar("3 of 14", LINE, true);
         let keys: Vec<_> = v.prompts.iter().map(|p| p.pad).collect();
-        assert_eq!(keys, ["X", "R3", "L3", "LB", "RB", "Y"]);
+        assert_eq!(keys, ["X", "R3", "L3", "LB", "RB", "RT", "Y"]);
         assert!(v.card.contains("Paige") && v.title.is_empty());
     }
 
