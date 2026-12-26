@@ -2808,6 +2808,15 @@ fn register_switches() {
     });
     register_choice(Choice {
         group: "Intimacy",
+        key: "intimacy.photo_brightness",
+        label: "Photo Brightness",
+        help: "How bright Photo Look shows the photos in Strangers. The saved photos stay as they are. Restart the game if a change doesn't show.",
+        values: strangers_textures::brightnesses,
+        get: strangers_textures::brightness,
+        set: strangers_textures::set_brightness,
+    });
+    register_choice(Choice {
+        group: "Intimacy",
         key: "intimacy.flirt_difficulty",
         label: "Flirt Rejection Chance",
         help: "Adjust how often club & street women reject your flirting (Pester dating app matches NEVER reject).",

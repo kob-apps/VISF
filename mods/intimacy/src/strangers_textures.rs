@@ -2,6 +2,7 @@
 //! The stock archive is opened read-only to identify the exact texture ranges.
 //! No installed game or runner file is ever rewritten.
 use crate::strangers::{self, CAPACITY, SLOT_TEX};
+use crate::strangers_light::{LOOKS, NORMAL};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -9,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -26,15 +27,19 @@ const COUNT: usize = CAPACITY + 2;
 // hide the old bytes immediately and retire that slot until next launch.
 struct Picture {
     data: OnceLock<Box<[u8]>>,
-    /// The same picture as the phone shows it with `LOOK` on. The saved one is never changed.
-    styled: OnceLock<Box<[u8]>>,
+    /// The same picture as the phone shows it with `LOOK` on, for every brightness. The saved one is never
+    /// changed.
+    styled: [OnceLock<Box<[u8]>>; LOOKS.len()],
+    /// There is a `portrait-NN.keep` beside it: it is always shown exactly as it was saved.
+    keep: AtomicBool,
     hidden: AtomicBool,
 }
 impl Picture {
     const fn new() -> Self {
         Self {
             data: OnceLock::new(),
-            styled: OnceLock::new(),
+            styled: [const { OnceLock::new() }; LOOKS.len()],
+            keep: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
         }
     }
@@ -45,9 +50,11 @@ impl Picture {
             self.data.get().map(|d| d.as_ref())
         }
     }
-    fn on_phone(&self, look: bool) -> Option<&[u8]> {
+    fn on_phone(&self, look: Option<usize>) -> Option<&[u8]> {
         let saved = self.bytes()?;
-        Some(if look { self.styled.get_or_init(|| crate::strangers_photo::styled(saved)) } else { saved })
+        let look = look.filter(|_| !self.keep.load(Ordering::Acquire));
+        let styled = |i: usize| self.styled[i].get_or_init(|| crate::strangers_photo::styled(saved, &LOOKS[i].1));
+        Some(look.map_or(saved, |i| styled(i)))
     }
 }
 static LOOK: AtomicBool = AtomicBool::new(true);
@@ -60,10 +67,35 @@ pub fn set_look(on: bool) {
     LOOK.store(on, Ordering::Relaxed);
 }
 
+static BRIGHTNESS: AtomicUsize = AtomicUsize::new(NORMAL);
+
+pub fn brightnesses() -> Vec<String> {
+    LOOKS.iter().map(|l| l.0.to_owned()).collect()
+}
+
+pub fn brightness() -> usize {
+    BRIGHTNESS.load(Ordering::Relaxed)
+}
+
+pub fn set_brightness(i: usize) {
+    let i = i.min(LOOKS.len() - 1);
+    if BRIGHTNESS.swap(i, Ordering::Relaxed) != i {
+        prepare();
+    }
+}
+
+fn shown() -> Option<usize> {
+    look().then(brightness)
+}
+
 static PHOTOS: [Picture; CAPACITY] = [const { Picture::new() }; CAPACITY];
 
 fn portrait_path(dir: &Path, slot: usize) -> PathBuf {
     dir.join(format!("portrait-{slot:02}.bc1"))
+}
+
+fn keep_path(dir: &Path, slot: usize) -> PathBuf {
+    portrait_path(dir, slot).with_extension("keep")
 }
 
 fn read_portrait(path: &Path) -> Option<Box<[u8]>> {
@@ -91,7 +123,10 @@ fn write_portrait(dir: &Path, slot: usize, data: &[u8]) -> io::Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, portrait_path(dir, slot))
+        fs::rename(&tmp, portrait_path(dir, slot))?;
+        // That was for the picture before.
+        let _ = fs::remove_file(keep_path(dir, slot));
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -104,6 +139,7 @@ pub fn load(slot: usize) {
         && let Some(data) = read_portrait(&portrait_path(&dir, slot))
     {
         let _ = pic.data.set(data);
+        pic.keep.store(keep_path(&dir, slot).exists(), Ordering::Release);
     }
 }
 
@@ -111,7 +147,7 @@ pub fn load(slot: usize) {
 pub fn prepare() {
     std::thread::spawn(|| {
         for p in PHOTOS.iter() {
-            p.on_phone(look());
+            p.on_phone(shown());
         }
     });
 }
@@ -134,8 +170,8 @@ pub fn store(slot: usize, data: &[u8]) -> bool {
     if pic.data.set(data.into()).is_err() {
         return false;
     }
-    let _ = pic.styled.set(crate::strangers_photo::styled(data));
     pic.hidden.store(false, Ordering::Release);
+    pic.on_phone(shown());
     true
 }
 
@@ -152,6 +188,7 @@ pub fn clear(slot: usize) -> bool {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
         _ => {}
     }
+    let _ = fs::remove_file(keep_path(&dir, slot));
     pic.hidden.store(true, Ordering::Release);
     true
 }
@@ -277,7 +314,7 @@ fn pixels(slot: usize) -> &'static [u8] {
     if slot == ICON_SLOT {
         return APP;
     }
-    PHOTOS.get(slot).and_then(|p| p.on_phone(look())).unwrap_or(EMPTY)
+    PHOTOS.get(slot).and_then(|p| p.on_phone(shown())).unwrap_or(EMPTY)
 }
 
 // The title uses the Xbox 0x48-byte DSTORAGE_REQUEST ABI. Both runtimes
@@ -745,12 +782,19 @@ mod tests {
         assert_eq!(read_portrait(&path).unwrap().as_ref(), bytes.as_slice());
         let pic = Picture::new();
         pic.data.set(read_portrait(&path).unwrap()).unwrap();
-        assert_eq!(pic.on_phone(false).unwrap(), bytes);
-        assert_ne!(pic.on_phone(true).unwrap(), bytes, "another look");
+        assert_eq!(pic.on_phone(None).unwrap(), bytes);
+        assert_ne!(pic.on_phone(Some(0)).unwrap(), bytes, "another look");
+        assert_ne!(pic.on_phone(Some(0)).unwrap(), pic.on_phone(Some(NORMAL)).unwrap());
+        pic.keep.store(true, Ordering::Release);
+        assert_eq!(pic.on_phone(Some(NORMAL)).unwrap(), bytes, "to be left as it is");
         let queued = pic.bytes().unwrap();
         pic.hidden.store(true, Ordering::Release);
         assert!(pic.bytes().is_none());
         assert_eq!(queued, bytes);
+        // A new picture in its place is not the one that was to be kept.
+        fs::write(keep_path(&d, 0), []).unwrap();
+        write_portrait(&d, 0, &bytes).unwrap();
+        assert!(!keep_path(&d, 0).exists());
         fs::remove_file(path).unwrap();
         fs::remove_dir(d).unwrap();
     }

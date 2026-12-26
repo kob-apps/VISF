@@ -1,8 +1,7 @@
 //! A single Windows Graphics Capture item for the foreground title window.
 //! The item never follows focus. There is no display capture or alternate pixel source.
-use crate::strangers_light::{self, Curve, Grade};
+use crate::strangers_light::{self, Curve, Grade, LOOKS, NORMAL};
 use crate::strangers_photo::{H, W};
-use std::ops::Range;
 use std::time::{Duration, Instant};
 use windows::{
     Graphics::{
@@ -173,11 +172,12 @@ fn expose(rgb: &[[f32; 3]], white: f32, hdr: Option<&Curve>) -> Vec<[u8; 3]> {
         .iter()
         .map(|&p| hdr.map_or_else(|| strangers_light::from_sdr(p.map(|v| v / white)), |c| strangers_light::from_hdr(c, p)))
         .collect();
-    let seen = |x: Range<usize>, y: Range<usize>| -> Vec<([f32; 3], f32)> {
-        let row = |y: usize| x.clone().step_by(2).map(move |x| y * W + x);
-        y.step_by(2).flat_map(row).map(|i| (scene[i], 1.0)).collect()
-    };
-    let grade = Grade::of(&seen(W / 4..W * 3 / 4, H / 8..H * 7 / 8), &seen(0..W, 0..H), false);
+    let all: Vec<_> = (0..H).step_by(2).flat_map(|y| (0..W).step_by(2).map(move |x| (x, y))).collect();
+    let dot = |&(x, y): &(usize, usize), n: f32| (scene[y * W + x], n);
+    let her = |p: &(usize, usize)| strangers_light::weight(p.0 as f32 / W as f32, p.1 as f32 / H as f32);
+    let middle = all.iter().map(|p| dot(p, her(p))).filter(|d| d.1 > 0.05).collect();
+    let all = all.iter().map(|p| dot(p, 1.0)).collect();
+    let grade = Grade::of(&middle, &all, false, &LOOKS[NORMAL].1);
     tracing::info!("intimacy/strangers: photo light: white {white:.2}, {}, {grade:?}", if hdr.is_some() { "HDR" } else { "SDR" });
     let Some(grade) = grade else { return vec![[0; 3]; rgb.len()] };
     scene.into_iter().map(|p| grade.give(p).map(from_linear)).collect()
@@ -494,13 +494,13 @@ mod tests {
             for c in &screens {
                 let seen: Vec<[f32; 3]> = scene(k).iter().map(|&p| c.show(p).map(|v| v / 80.0)).collect();
                 let [skin, hair, sand] = parts(&expose(&seen, 3.0, Some(c)));
-                assert!((66.0..92.0).contains(&luma(skin)) && skin[0] > skin[1] && skin[1] > skin[2], "{k}: {skin:?}");
-                assert!(luma(hair) < 40.0 && luma(sand) > luma(skin) + 25.0 && luma(sand) < 215.0, "{k}: {hair:?} {sand:?}");
+                assert!((108.0..142.0).contains(&luma(skin)) && skin[0] > skin[1] && skin[1] > skin[2], "{k}: {skin:?}");
+                assert!(luma(hair) < 60.0 && luma(sand) > luma(skin) + 25.0 && luma(sand) < 235.0, "{k}: {hair:?} {sand:?}");
             }
         }
         // Without HDR, and where there is next to no light.
         let [skin, ..] = parts(&expose(&scene(0.5), 1.0, None));
-        assert!((66.0..92.0).contains(&luma(skin)), "{skin:?}");
+        assert!((108.0..142.0).contains(&luma(skin)), "{skin:?}");
         let [night, ..] = parts(&expose(&scene(0.002), 1.0, None));
         assert!(luma(night) < luma(skin) - 15.0, "{night:?}");
         assert_eq!(expose(&vec![[0.0; 3]; W * H], 1.0, None)[row], [0, 0, 0]);

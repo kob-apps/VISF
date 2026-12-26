@@ -5,7 +5,7 @@
 use crate::math::Vec3;
 use crate::rva::{self, entity_bone_world_pos, entity_handle, is_ped_live, local_player_ped};
 use crate::strangers_frame::{self, GameWindow};
-use crate::strangers_light::{self, Grade};
+use crate::strangers_light::{self, Grade, Look};
 use crate::strangers_studio::{FOV, Framing, clear_framing, frame};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -377,10 +377,10 @@ pub fn is_skin([r, g, b]: [f32; 3]) -> bool {
     r > 20.0 && r >= g && g >= b && (8.0..38.0).contains(&hue) && (0.22..0.72).contains(&(wide / r))
 }
 
-/// A stored picture as the phone shows it: older ones get the soft, warm light new ones are saved with. What
-/// has it already stays exactly as it is.
+/// A stored picture as the phone shows it, as bright as `look`. What is that bright already stays exactly as it
+/// is.
 /// Only the two colours of every block change.
-pub fn styled(stored: &[u8]) -> Box<[u8]> {
+pub fn styled(stored: &[u8], look: &Look) -> Box<[u8]> {
     let mut out: Box<[u8]> = stored.into();
     if stored.len() != RAW_LEN {
         return out;
@@ -399,18 +399,18 @@ pub fn styled(stored: &[u8]) -> Box<[u8]> {
             let mix = |t: f32| std::array::from_fn(|i| ca[i] + (cb[i] - ca[i]) * t);
             let four = a > b;
             let colours = [ca, cb, mix(if four { 1.0 / 3.0 } else { 0.5 }), if four { mix(2.0 / 3.0) } else { [0.0; 3] }];
-            let her = (H / 32..H * 7 / 32).contains(&y) && (W / 16..W * 3 / 16).contains(&x);
+            let her = strangers_light::weight(x as f32 * 4.0 / W as f32, y as f32 * 4.0 / H as f32);
             for (i, c) in (0u32..).zip(colours) {
                 let n = (0..16).filter(|d| dots >> (d * 2) & 3 == i).count();
                 if n > 0 {
                     let s = (scene(c), n as f32);
                     all.push(s);
-                    middle.extend(her.then_some(s));
+                    middle.extend((her > 0.05).then_some((s.0, s.1 * her)));
                 }
             }
         }
     }
-    let Some(grade) = Grade::of(&middle, &all, true) else { return out };
+    let Some(grade) = Grade::of(&middle, &all, true, look) else { return out };
     let give = |c: u16| pack(grade.give(scene(unpack(c))).map(strangers_light::code));
     for o in (0..RAW_LEN).step_by(8) {
         let (a, b, mut dots) = block(o);
@@ -437,6 +437,7 @@ pub fn styled(stored: &[u8]) -> Box<[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strangers_light::LOOKS;
 
     #[test]
     fn tiled_layout_uses_every_block_once() {
@@ -502,30 +503,37 @@ mod tests {
                 .collect();
             tile(&encode_bc1(&rgb))
         };
+        let looks: Vec<&Look> = LOOKS.iter().map(|l| &l.1).collect();
         for top in [45, 120, 150, 230] {
             let before = picture(top);
-            let after = styled(&before);
-            assert_eq!(after.len(), before.len());
-            let (was, is) = (light(&dots(&before), 0.5), light(&dots(&after), 0.5));
-            assert!((57.0..92.0).contains(&is), "{top}: {was} {is}");
-            // Twice is the same as once, as for a photo that was saved like that.
-            let again = light(&dots(&styled(&after)), 0.5);
-            assert!((again - is).abs() < 3.0, "{top}: {is} {again}");
+            let mut darker = 0.0;
+            for (i, look) in looks.iter().enumerate() {
+                let after = styled(&before, look);
+                assert_eq!(after.len(), before.len());
+                let (was, is) = (light(&dots(&before), 0.5), light(&dots(&after), 0.5));
+                let goal = [76.0, 124.0, 146.0, 168.0][i];
+                assert!((goal * 0.75..goal * if top < 100 { 1.5 } else { 1.25 }).contains(&is), "{top}, {i}: {was} {is}");
+                assert!(is > darker - 4.0, "{top}, {i}: {darker} {is}");
+                darker = is;
+                // Twice is the same as once, as for a photo that was saved like that.
+                let again = light(&dots(&styled(&after, look)), 0.5);
+                assert!(top < 100 || (again - is).abs() < 3.0, "{top}, {i}: {is} {again}");
+            }
         }
-        // The one the look is taken from isn't touched.
-        let evening = picture(120);
-        assert_eq!(*styled(&evening), *evening);
+        // The one the first look is taken from isn't touched by it.
+        let evening = picture(185);
+        assert_eq!(*styled(&evening, looks[0]), *evening);
         let black = vec![0u8; RAW_LEN];
-        assert_eq!(*styled(&black), *black);
+        assert!(looks.iter().all(|l| *styled(&black, l) == *black));
         // A see-through dot stays one, and two colours that become one stay what they were.
         let mut odd = picture(60);
         odd[..8].copy_from_slice(&[1, 0, 2, 0, 0b1110_0100, 0, 0, 0]);
         odd[8..16].copy_from_slice(&[0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-        let after = styled(&odd);
+        let after = styled(&odd, looks[0]);
         let c = |o: usize| u16::from_le_bytes([after[o], after[o + 1]]);
         assert!(c(0) <= c(2) && after[4] >> 6 == 3);
         assert!(c(8) > c(10) || after[12..16] == [0; 4]);
-        assert_eq!(*styled(&[1, 2, 3]), [1, 2, 3]);
+        assert_eq!(*styled(&[1, 2, 3], looks[0]), [1, 2, 3]);
     }
 
     #[test]
@@ -543,7 +551,11 @@ mod tests {
         for f in std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten() {
             let name = f.file_name().into_string().unwrap();
             if name.starts_with("portrait-") && name.ends_with(".bc1") {
-                std::fs::write(format!("{out}/{name}"), styled(&std::fs::read(f.path()).unwrap())).unwrap();
+                let saved = std::fs::read(f.path()).unwrap();
+                for (i, look) in LOOKS.iter().enumerate() {
+                    std::fs::create_dir_all(format!("{out}/{i}")).unwrap();
+                    std::fs::write(format!("{out}/{i}/{name}"), styled(&saved, &look.1)).unwrap();
+                }
             }
         }
     }

@@ -155,11 +155,13 @@ pub fn from_hdr(curve: &Curve, p: [f32; 3]) -> [f32; 3] {
     p.map(|v| 0.5 * curve.scene(v.max(1e-4)) + 0.5 * v * k)
 }
 
-/// The same for a dot of a normal picture, 0 to 1.
+/// The same for a dot of a normal picture, 0 to 1: what `shown` makes that dot of.
 pub fn from_sdr(p: [f32; 3]) -> [f32; 3] {
     let y = light(p).max(1e-5);
     let k = from_film(y) / y;
-    p.map(|v| v * k)
+    let first = p.map(|v| 0.5 * v * k + 0.5 * from_film(v));
+    let now = shown(first);
+    std::array::from_fn(|i| first[i] * ((p[i] + 1e-4) / (now[i] + 1e-4)).clamp(0.5, 2.0))
 }
 
 /// And out again: a normal picture, 0 to 1. Bright colours fade a little into white.
@@ -169,17 +171,32 @@ fn shown(scene: [f32; 3]) -> [f32; 3] {
     scene.map(|v| (0.5 * v * k + 0.5 * to_film(v)).clamp(0.0, 1.0))
 }
 
-/// How bright (0 to 255) half of her skin is, or half of the picture around her when there is little skin to
-/// see; a quarter of the picture is darker than `DARK`, and little of it is lighter than `BRIGHT`. After one
-/// taken in the evening under a street light.
-const HER: f32 = 76.0;
-const AROUND: f32 = 58.0;
-const LEAST: f32 = 40.0;
-const DARK: f32 = 26.0;
-const BRIGHT: f32 = 165.0;
-/// How much more red than blue her skin has.
-const WARM: f32 = 1.98;
-/// So much more light at the most: night stays night.
+/// How bright a picture gets, all from 0 to 255.
+pub struct Look {
+    /// Half of her skin.
+    her: f32,
+    /// Half of the picture around her, when there is little skin to see.
+    around: f32,
+    /// The middle of the picture at the least.
+    least: f32,
+    /// A quarter of the picture is darker,
+    dark: f32,
+    /// and little of it is lighter.
+    bright: f32,
+    /// How much more red than blue her skin has.
+    warm: f32,
+}
+
+/// The first is after a photo taken in the evening under a street light. In the sun that is far too dark.
+pub const LOOKS: [(&str, Look); 4] = [
+    ("Evening", Look { her: 76.0, around: 58.0, least: 40.0, dark: 26.0, bright: 165.0, warm: 1.98 }),
+    ("Normal", Look { her: 124.0, around: 98.0, least: 66.0, dark: 36.0, bright: 212.0, warm: 1.8 }),
+    ("Bright", Look { her: 146.0, around: 118.0, least: 82.0, dark: 44.0, bright: 228.0, warm: 1.74 }),
+    ("Very Bright", Look { her: 168.0, around: 140.0, least: 100.0, dark: 54.0, bright: 240.0, warm: 1.68 }),
+];
+/// What new photos are saved with.
+pub const NORMAL: usize = 1;
+/// So much more light at the most for the first look: night stays night.
 const MORE: f32 = 12.0;
 /// So much of the middle has to be skin.
 const SKIN_SHARE: f32 = 1.0 / 16.0;
@@ -191,10 +208,17 @@ pub struct Grade {
     her: f32,
     low: f32,
     high: f32,
+    /// What is this dark in a saved picture has no colours left to bring out: it stays black.
+    black: f32,
     tint: [f32; 3],
 }
 
 type Seen = Vec<([f32; 3], f32)>;
+
+/// How much a dot counts for her light, `x` and `y` from 0 to 1: most where her face and shoulders are.
+pub fn weight(x: f32, y: f32) -> f32 {
+    (-((x - 0.5) / 0.2).powi(2) - ((y - 0.36) / 0.3).powi(2)).exp()
+}
 
 fn part(list: &mut [(f32, f32)], share: f32) -> f32 {
     list.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -204,6 +228,12 @@ fn part(list: &mut [(f32, f32)], share: f32) -> f32 {
         left <= 0.0
     });
     there.or(list.last()).map_or(0.0, |v| v.0)
+}
+
+/// 0 up to `dark`, and 1 from so many `stops` above it.
+fn rise(y: f32, dark: f32, stops: f32) -> f32 {
+    let v = ((y / dark).log2() / stops).clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
 }
 
 /// Stops away from her: near her nothing changes, further away it is `k` of it.
@@ -223,7 +253,7 @@ fn bend(d: f32, low: f32, high: f32) -> f32 {
 impl Grade {
     /// `middle`: where she is, `all`: the whole picture, both as light in the scene with how many dots have it.
     /// `None` when a picture that is already `saved` looks like that, or shows nothing.
-    pub fn of(middle: &Seen, all: &Seen, saved: bool) -> Option<Grade> {
+    pub fn of(middle: &Seen, all: &Seen, saved: bool, look: &Look) -> Option<Grade> {
         let total: f32 = middle.iter().map(|s| s.1).sum();
         let mut lights: Vec<(f32, f32)> = all.iter().map(|s| (light(s.0).max(1e-6), s.1)).collect();
         if total <= 0.0 || code(to_film(part(&mut lights, 0.95))) < 2.0 {
@@ -231,50 +261,61 @@ impl Grade {
         }
         let value = |c: f32| from_film(uncode(c));
         let around = (middle.iter().map(|s| light(s.0).max(1e-4).ln() * s.1).sum::<f32>() / total).exp();
+        // In blue light her skin is only told from the rest when the picture is made warmer. Grey hair is too then,
+        // so that is for when there is no other.
         let skin = |open: f32| -> Seen {
-            let is = |p: [f32; 3]| {
-                let c = shown(p.map(|v| v * open)).map(code);
-                is_skin(c) || is_skin([c[0] * 1.12, c[1], c[2] * 0.82].map(|v| v.min(255.0)))
+            let list = |red: f32, blue: f32| -> Seen {
+                let is = |p: [f32; 3]| {
+                    let c = shown(p.map(|v| v * open)).map(code);
+                    is_skin([(c[0] * red).min(255.0), c[1], c[2] * blue])
+                };
+                middle.iter().filter(|s| is(s.0)).copied().collect()
             };
-            let list: Seen = middle.iter().filter(|s| is(s.0)).copied().collect();
-            if list.iter().map(|s| s.1).sum::<f32>() >= total * SKIN_SHARE { list } else { Vec::new() }
+            let enough = |l: &Seen| l.iter().map(|s| s.1).sum::<f32>() >= total * SKIN_SHARE;
+            [(1.0, 1.0), (1.12, 0.82)].into_iter().map(|(red, blue)| list(red, blue)).find(enough).unwrap_or_default()
         };
         let level = |list: &Seen| part(&mut list.iter().map(|s| (light(s.0), s.1)).collect::<Vec<_>>(), 0.5);
-        let mut open = if saved { 1.0 } else { value(AROUND) / around };
+        let mut open = if saved { 1.0 } else { value(look.around) / around };
         let mut her = around;
-        let mut goal = AROUND;
+        let mut goal = look.around;
         for _ in 0..if saved { 1 } else { 3 } {
             let list = skin(open);
-            (her, goal) = if list.is_empty() { (around, AROUND) } else { (level(&list), HER) };
+            (her, goal) = if list.is_empty() { (around, look.around) } else { (level(&list), look.her) };
             if !saved {
                 open = value(goal) / her;
             }
         }
-        // Black clothes or a dark skin in front of a dark wall: the rest must not go black for it.
-        let wanted = (value(goal) / her).max(value(LEAST) / around).min(MORE);
+        // Black clothes or a dark skin in front of a dark wall: the rest must not go black for it, but she comes
+        // first, and a night sky stays one.
+        let more = MORE * value(look.her) / value(LOOKS[0].1.her);
+        let right = value(goal) / her;
+        let wanted = right.max((value(look.least) / around).min(right * 1.25)).min(more);
         let now = code(to_film(her));
-        let dark = code(to_film(part(&mut lights, 0.25)));
-        let fine = saved
-            && ((goal * 0.92..goal * 1.21).contains(&now)
-                || ((goal * 0.76..goal).contains(&now) && dark >= 20.0)
-                || (0.89..1.12).contains(&wanted));
-        open = if fine { 1.0 } else { wanted };
+        let fine = saved && ((goal * 0.92..goal * 1.15).contains(&now) || (0.89..1.12).contains(&wanted));
+        let black = if saved { from_film(uncode(5.0)) } else { 0.0 };
+        open = if fine {
+            1.0
+        } else if saved && wanted > 1.0 {
+            (1.0 + (wanted - 1.0) / rise(her, black, 2.0).max(0.2)).min(more)
+        } else {
+            wanted
+        };
         let (mut low, mut high) = (1.0, 1.0);
         if !fine {
             let far = |lights: &mut Vec<(f32, f32)>, share: f32| (part(lights, share) / her).log2();
             let goal = |c: f32| (value(c) / (her * open)).log2();
-            let steps = || (0..=25).map(|i| 1.0 - i as f32 * 0.02);
+            let steps = || (0..=20).map(|i| 1.0 - i as f32 * 0.02);
             let (d, b) = (far(&mut lights, 0.25), far(&mut lights, 0.95));
-            low = steps().find(|&k| bend(d, k, 1.0) >= goal(DARK)).unwrap_or(0.5);
-            high = steps().find(|&k| bend(b, 1.0, k) <= goal(BRIGHT)).unwrap_or(0.5);
+            low = steps().find(|&k| bend(d, k, 1.0) >= goal(look.dark)).unwrap_or(0.6);
+            high = steps().find(|&k| bend(b, 1.0, k) <= goal(look.bright)).unwrap_or(0.6);
         }
-        let mut grade = Grade { open, her, low, high, tint: [1.0; 3] };
+        let mut grade = Grade { open, her, low, high, black, tint: [1.0; 3] };
         let list = skin(open);
         let sum = list.iter().fold([0.0f32; 3], |a, s| {
             let c = grade.give(s.0).map(code);
             std::array::from_fn(|i| a[i] + c[i] * s.1)
         });
-        let warm = if list.is_empty() { 1.0 } else { (WARM * sum[2] / sum[0].max(1.0)).powf(2.2).clamp(1.0, 2.0) };
+        let warm = if list.is_empty() { 1.0 } else { (look.warm * sum[2] / sum[0].max(1.0)).powf(2.2).clamp(1.0, 2.0) };
         if warm >= 1.1 {
             let tint = [warm.powf(0.4), 1.0, warm.powf(-0.6)];
             let k = light(tint);
@@ -290,11 +331,11 @@ impl Grade {
         let y = light(scene).max(1e-7);
         let d = (y / self.her).log2();
         let k = self.open * (bend(d, self.low, self.high) - d).exp2();
+        let k = if self.black > 0.0 && k > 1.0 { 1.0 + (k - 1.0) * rise(y, self.black, 2.0) } else { k };
         // Only what is lit gets warmer: shadows stay cool.
         static UNLIT: OnceLock<f32> = OnceLock::new();
         let unlit = *UNLIT.get_or_init(|| from_film(uncode(14.0)));
-        let lit = ((y * k / unlit).log2() / 2.5).clamp(0.0, 1.0);
-        let lit = lit * lit * (3.0 - 2.0 * lit);
+        let lit = rise(y * k, unlit, 2.5);
         shown(std::array::from_fn(|i| scene[i].max(0.0) * k * (1.0 + (self.tint[i] - 1.0) * lit)))
     }
 }
@@ -393,6 +434,15 @@ mod tests {
         for (stop, v) in [(-3.0f32, 11.0f32), (-1.0, 51.0), (0.0, 89.0), (2.0, 181.0), (5.0, 248.0)] {
             let is = code(to_film(0.18 * stop.exp2()));
             assert!((is - v).abs() < 1.5, "{stop}: {is}");
+        }
+    }
+
+    #[test]
+    fn a_saved_picture_comes_out_with_the_same_colours() {
+        for p in [[150, 108, 76], [95, 68, 48], [40, 26, 18], [110, 75, 30], [230, 200, 180], [200, 40, 120], [30, 60, 140], [90, 90, 90]] {
+            let p = p.map(|v| v as f32);
+            let again = shown(from_sdr(p.map(uncode))).map(code);
+            assert!((0..3).all(|i| (again[i] - p[i]).abs() < 4.0), "{p:?} {again:?}");
         }
     }
 
